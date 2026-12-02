@@ -170,7 +170,6 @@ impl Store {
             })
             .count()
     }
-    #[cfg(feature = "full")]
     pub fn dbsize(&self) -> usize {
         let mut g = self.inner.lock().unwrap();
         g.dbsize()
@@ -259,7 +258,6 @@ impl Inner {
         }
     }
 
-    #[cfg(feature = "full")]
     fn dbsize(&mut self) -> usize {
         self.data.len()
     }

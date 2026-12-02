@@ -11,6 +11,7 @@ use std::{
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
 static PORT: AtomicU16 = AtomicU16::new(20000);
+static METRICS_PORT: AtomicU16 = AtomicU16::new(30000);
 
 const SET_A: &[u8] = b"*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n";
 const PASSWORD: &str = "s3cret";
@@ -43,6 +44,7 @@ impl Drop for TempDir {
 struct Server {
     child: Child,
     port: u16,
+    metrics_port: u16,
 }
 
 impl Server {
@@ -77,9 +79,11 @@ impl Server {
         stdout: Stdio,
     ) -> Server {
         let port = PORT.fetch_add(1, Ordering::SeqCst);
+        let metrics_port = METRICS_PORT.fetch_add(1, Ordering::SeqCst);
         let child = Command::new(env!("CARGO_BIN_EXE_minidis"))
             .env("BIND_ADDR", "127.0.0.1")
             .env("EXPOSE_PORT", port.to_string())
+            .env("METRICS_PORT", metrics_port.to_string())
             .env("AOF_PATH", aof)
             .env("AOF_FSYNC", fsync)
             .env("LOG_LEVEL", "ERR")
@@ -88,7 +92,11 @@ impl Server {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        Server { child, port }
+        Server {
+            child,
+            port,
+            metrics_port,
+        }
     }
 
     fn wait_until_ready(&mut self) {
@@ -116,6 +124,27 @@ impl Server {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         stream
+    }
+
+    fn http_get(&self, path: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut stream = loop {
+            match TcpStream::connect(("127.0.0.1", self.metrics_port)) {
+                Ok(stream) => break stream,
+                Err(e) => {
+                    assert!(Instant::now() < deadline, "metrics port not open: {e}");
+                    sleep(Duration::from_millis(50));
+                }
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
     }
 
     fn stop(&mut self) {
@@ -648,7 +677,6 @@ fn lite_rejects_full_only_commands() {
         &["LPUSH", "l", "x"][..],
         &["HSET", "h", "f", "v"][..],
         &["TYPE", "k"][..],
-        &["DBSIZE"][..],
         &["REWRITEAOF"][..],
         &["EXISTS", "k"][..],
         &["SETNX", "k", "v"][..],
@@ -673,6 +701,7 @@ fn lite_rejects_full_only_commands() {
         "-ERR syntax error\r\n"
     );
     assert_eq!(send(&mut c, &["PING"]), "+PONG\r\n");
+    assert_eq!(send(&mut c, &["DBSIZE"]), ":0\r\n");
 }
 
 #[cfg(not(feature = "full"))]
@@ -1250,4 +1279,68 @@ fn keys_and_scan_list_keys_after_a_restart() {
     all.push("queue".to_owned());
     all.sort();
     assert_eq!(scanned, all);
+}
+
+fn http_body(response: &str) -> &str {
+    response
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("no header end: {response:?}"))
+        .1
+}
+
+#[test]
+fn metrics_endpoint_serves_the_prometheus_text_format() {
+    let dir = TempDir::new();
+    let server = Server::start(&dir.aof());
+
+    let response = server.http_get("/metrics");
+
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    let mut headers = head.lines();
+    assert_eq!(headers.next(), Some("HTTP/1.1 200 OK"));
+    let headers: Vec<&str> = headers.collect();
+    assert!(headers.contains(&"Content-Type: text/plain; version=0.0.4"));
+    assert!(headers.contains(&format!("Content-Length: {}", body.len()).as_str()));
+    assert!(body.contains("# TYPE minidis_commands_processed_total counter\n"));
+    assert!(body.ends_with('\n'));
+}
+
+#[test]
+fn metrics_endpoint_counts_commands_errors_and_keys() {
+    let dir = TempDir::new();
+    let server = Server::start(&dir.aof());
+    let mut stream = server.connect();
+
+    assert_eq!(send(&mut stream, &["SET", "a", "1"]), "+OK\r\n");
+    assert_eq!(send(&mut stream, &["SET", "b", "2"]), "+OK\r\n");
+    assert_eq!(send(&mut stream, &["GET", "a"]), "$1\r\n1\r\n");
+    assert!(send(&mut stream, &["NOSUCHCOMMAND"]).starts_with("-ERR "));
+
+    let response = server.http_get("/metrics");
+    let lines: Vec<&str> = http_body(&response).lines().collect();
+
+    for expected in [
+        "minidis_commands_processed_total{command=\"set\"} 2",
+        "minidis_commands_processed_total{command=\"get\"} 1",
+        "minidis_command_errors_total{code=\"ERR\"} 1",
+        "minidis_keys 2",
+    ] {
+        assert!(lines.contains(&expected), "missing {expected:?}");
+    }
+    let aof_size = fs::metadata(dir.aof()).unwrap().len();
+    assert!(lines.contains(&format!("minidis_aof_size_bytes {aof_size}").as_str()));
+}
+
+#[test]
+fn metrics_endpoint_answers_404_for_other_paths() {
+    let dir = TempDir::new();
+    let server = Server::start(&dir.aof());
+
+    for path in ["/", "/metricsx", "/health"] {
+        let response = server.http_get(path);
+        assert!(
+            response.starts_with("HTTP/1.1 404 Not Found\r\n"),
+            "{path}: {response:?}"
+        );
+    }
 }

@@ -96,7 +96,6 @@ pub enum Command {
     Persist {
         key: Vec<u8>,
     },
-    #[cfg(feature = "full")]
     Dbsize {},
     #[cfg(feature = "full")]
     Rewriteaof,

@@ -10,6 +10,7 @@ What it does:
 - Expires keys after a TTL (checked on access, plus a background cleanup)
 - Saves writes to an append-only file (AOF) and replays it on startup
 - Optionally requires a password, set with `REQUIREPASS`. See [Authentication](#authentication)
+- Exposes Prometheus metrics over HTTP on a separate port. See [Metrics](#metrics)
 - Ships as a Docker image and a Helm chart on GitHub Container Registry (GHCR)
 - Comes in two builds: the full build (default) and a minimal lite build. See [Lite build](#lite-build)
 
@@ -146,7 +147,7 @@ minidis has no TLS, so the password and all data cross the network in plain text
 
 ## Lite build
 
-The lite build is a minimal variant for deployments that only need a small string store. It supports `PING`, `GET`, `SET key value` without options, and `DEL`, plus the handshake commands `HELLO`, `INFO`, `COMMAND`, `COMMAND DOCS` and `CLIENT SETINFO`, so clients connect to it in the same way. `ECHO`, RESP3, inline commands and authentication (`AUTH`, `REQUIREPASS`) are available in both builds. Every other command is rejected as an unknown command, and `SET` with options replies `ERR syntax error`.
+The lite build is a minimal variant for deployments that only need a small string store. It supports `PING`, `GET`, `SET key value` without options, `DEL` and `DBSIZE`, plus the handshake commands `HELLO`, `INFO`, `COMMAND`, `COMMAND DOCS` and `CLIENT SETINFO`, so clients connect to it in the same way. `ECHO`, RESP3, inline commands and authentication (`AUTH`, `REQUIREPASS`) are available in both builds. Every other command is rejected as an unknown command, and `SET` with options replies `ERR syntax error`.
 
 The list, hash and expiry code is removed at compile time, not filtered at runtime. It is behind the Cargo feature `full`, which is on by default. The lite build turns the feature off:
 
@@ -183,6 +184,7 @@ All settings are environment variables.
 | --- | --- | --- |
 | `BIND_ADDR` | `0.0.0.0` | Address to listen on |
 | `EXPOSE_PORT` | `3131` | Port to listen on |
+| `METRICS_PORT` | `9131` | Port of the Prometheus metrics endpoint, on the same `BIND_ADDR`. See [Metrics](#metrics) |
 | `LOG_LEVEL` | `INFO` | One of `ERR`, `WARN`, `INFO`, `DEBUG`, in any case |
 | `PURGE_LIMIT` | `1000` | Most expired keys the background cleanup removes in one pass. Must be greater than 0. Full build only |
 | `PURGE_INTERVAL` | `100` | Milliseconds between cleanup passes. Must be greater than 0. Full build only |
@@ -225,7 +227,7 @@ Every write command that succeeds is appended to the AOF in RESP format. Reads a
 
 On `SIGTERM` or `SIGINT` the server shuts down in order:
 
-1. It stops accepting new connections.
+1. It stops accepting new connections on the client port and the metrics port.
 2. Idle connections are closed. A command that was already received is executed and answered first.
 3. The background cleanup stops.
 4. It waits up to `SHUTDOWN_TIMEOUT` seconds for the remaining connections to finish. Connections still open after that are closed without a reply.
@@ -234,6 +236,39 @@ On `SIGTERM` or `SIGINT` the server shuts down in order:
 The signal handlers are installed before the AOF is replayed, so a signal received during a long replay is handled once the replay is done.
 
 The server starts listening only after the replay, so clients and the Kubernetes readiness probe cannot connect until the data is loaded.
+
+## Metrics
+
+The server answers `GET /metrics` on `METRICS_PORT` (`9131` by default) with the Prometheus text format (`text/plain; version=0.0.4`). The endpoint is a minimal HTTP/1.1 handler: each connection serves one request and is then closed, and any other method or path returns `404 Not Found`.
+
+```sh
+curl http://127.0.0.1:9131/metrics
+```
+
+| Metric | Type | Description |
+| --- | --- | --- |
+| `minidis_connected_clients` | gauge | Client connections currently open |
+| `minidis_connections_received_total` | counter | Client connections accepted since startup |
+| `minidis_commands_processed_total` | counter | Commands executed, with a `command` label such as `get` or `client\|setinfo`. Every command of the build is listed, including those with a value of 0 |
+| `minidis_command_errors_total` | counter | Error replies, with a `code` label: `ERR`, `WRONGTYPE`, `NOAUTH`, `WRONGPASS`, `NOPROTO` or `other`. Protocol errors count as `ERR` |
+| `minidis_expired_keys_total` | counter | Expired keys removed by the background cleanup. Full build only |
+| `minidis_keys` | gauge | Keys in the data set, as returned by `DBSIZE` |
+| `minidis_aof_size_bytes` | gauge | Size of the AOF on disk. `0` when the file cannot be read |
+| `minidis_uptime_seconds` | gauge | Seconds since the server started |
+| `minidis_build_info` | gauge | Always `1`. The `version` and `variant` (`full` or `lite`) labels describe the running binary |
+
+Counters start at 0 on every start, including after a restart. Prometheus functions such as `rate()` and `increase()` handle these resets. Connections to the metrics port are not counted in `minidis_connected_clients` or `minidis_connections_received_total`, and they are not limited by `MAX_CLIENTS`.
+
+The endpoint has no authentication, even when `REQUIREPASS` is set. It exposes counts and sizes but no keys or values. Restrict access to the port with a firewall or a Kubernetes NetworkPolicy when it must not be reachable by other clients.
+
+A Prometheus scrape configuration for a server on the local host:
+
+```yaml
+scrape_configs:
+  - job_name: minidis
+    static_configs:
+      - targets: ["127.0.0.1:9131"]
+```
 
 ## Docker
 
@@ -245,7 +280,7 @@ The image sets `AOF_PATH=/data/appendonly.aof`, and `/data` is owned by the non-
 docker run -d -p 3131:3131 -v minidis-data:/data ghcr.io/shearlingenmouton/minidis:<version>
 ```
 
-Without a volume, the data is lost when the container is removed.
+Without a volume, the data is lost when the container is removed. To scrape the metrics from outside the container, also publish the metrics port with `-p 9131:9131`.
 
 The lite build is published under the same name with a `-lite` suffix on the tag, for example `ghcr.io/shearlingenmouton/minidis:<version>-lite`. To build it locally, pass the Cargo flag as a build argument:
 
@@ -271,6 +306,7 @@ Main values:
 | `variant` | `full` | `full` or `lite`. `lite` selects the image tag `<appVersion>-lite`. Any other value makes the chart fail to render |
 | `replicas` | `1` | Number of pods. Only `1` is accepted, because minidis is a single-node server. Any other value makes the chart fail to render |
 | `logLevel` | `INFO` | Sets `LOG_LEVEL` |
+| `metricsPort` | `9131` | Sets `METRICS_PORT`. The container port and the Service port named `metrics` use the same number. Must be an integer from 1 to 65535 |
 | `purge.limit` | `1000` | Sets `PURGE_LIMIT`. Not set when `variant` is `lite` |
 | `purge.interval` | `100` | Sets `PURGE_INTERVAL`. Not set when `variant` is `lite` |
 | `aof.path` | `/data/appendonly.aof` | Sets `AOF_PATH` |
@@ -291,7 +327,7 @@ Main values:
 | `pvc.storage` | `2Gi` | Size of the volume that holds the AOF |
 | `resources` | requests `100m` CPU and `128Mi` memory, no limits | Container resources. The whole data set is kept in memory, so raise `resources.requests.memory` for large data sets. Set `resources=null` to send no requests |
 
-The chart runs minidis as a StatefulSet with one replica. Besides the client Service, it creates a headless Service named `<name>-headless`, which the StatefulSet requires. The StatefulSet creates a `ReadWriteOnce` PersistentVolumeClaim from its claim template and mounts it at `/data`. The claim is named `minidis-data-<name>-sts-0`, which is `minidis-data-minidis-sts-0` by default. Kubernetes does not delete this claim when the StatefulSet is deleted, so `helm uninstall` keeps the data. To remove the data, delete the claim manually.
+The chart runs minidis as a StatefulSet with one replica. The client Service exposes two named ports: `resp` for clients and `metrics` for Prometheus. Besides the client Service, it creates a headless Service named `<name>-headless`, which the StatefulSet requires. The StatefulSet creates a `ReadWriteOnce` PersistentVolumeClaim from its claim template and mounts it at `/data`. The claim is named `minidis-data-<name>-sts-0`, which is `minidis-data-minidis-sts-0` by default. Kubernetes does not delete this claim when the StatefulSet is deleted, so `helm uninstall` keeps the data. To remove the data, delete the claim manually.
 
 minidis is a single-node server and must not be scaled beyond one replica. Each additional replica would get its own volume and AOF, and the Service would spread clients across independent datasets.
 

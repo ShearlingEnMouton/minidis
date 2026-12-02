@@ -10,27 +10,29 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     signal::unix::{Signal, SignalKind, signal},
+    task,
     time::{sleep, timeout},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 #[cfg(feature = "full")]
-use tokio::{
-    task,
-    time::{MissedTickBehavior, interval},
-};
+use tokio::time::{MissedTickBehavior, interval};
 
-use crate::command::{Command, CommandError, Protocol, Reply};
 use crate::store::Store;
 use crate::{
     aof::{Aof, FsyncPolicy},
     resp::ParseError,
+};
+use crate::{
+    command::{Command, CommandError, Protocol, Reply},
+    metrics::Metrics,
 };
 mod aof;
 mod command;
 mod healthcheck;
 mod limits;
 mod logger;
+mod metrics;
 mod resp;
 mod store;
 
@@ -49,6 +51,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     logger::check_env()?;
     let bind_addr = env_or("BIND_ADDR", "0.0.0.0");
     let port = env_or("EXPOSE_PORT", "3131");
+    let metrics_port = env_or("METRICS_PORT", "9131");
     #[cfg(feature = "full")]
     let purge_limit = env_positive_u64("PURGE_LIMIT", 1000)?;
     #[cfg(feature = "full")]
@@ -78,6 +81,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tokio::spawn(shutdown_signal(sigint, sigterm, cancellation_token.clone()));
 
     let store = Store::new();
+    let metrics = Arc::new(Metrics::new());
     let aof = Aof::open(&aof_path, policy)?;
     log_info!("AOF file: {}", aof_path);
     let replayed = Aof::replay(&aof_path, &store)?;
@@ -95,6 +99,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "full")]
     let reaper_token = cancellation_token.clone();
     #[cfg(feature = "full")]
+    let reaper_metrics = metrics.clone();
+    #[cfg(feature = "full")]
     task::spawn(async move {
         let mut purge_interval = interval(Duration::from_millis(purge_int));
         purge_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -106,6 +112,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let purged = reaper_store.purge_expired(purge_limit);
             if purged > 0 {
                 log_debug!("{purged} expired data have been purged.");
+                reaper_metrics.count_expired(purged);
             }
             if purged == purge_limit {
                 task::yield_now().await;
@@ -115,6 +122,60 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tokio::select! {
                 _ = purge_interval.tick() => {},
                 _ = reaper_token.cancelled() => break,
+            }
+        }
+    });
+
+    let metrics_addr = format!("{}:{}", bind_addr.ip(), metrics_port);
+    let metrics_listener = TcpListener::bind(metrics_addr).await?;
+    let metrics_store = store.clone();
+    let metrics_token = cancellation_token.clone();
+    let metrics_metrics = metrics.clone();
+    task::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = metrics_token.cancelled() => {
+                    drop(metrics_listener);
+                    break
+                },
+                res = metrics_listener.accept() => {
+                    let (mut socket, _) = match res {
+                        Ok(conn) => conn,
+                        Err(e) => {
+                            log_warn!("Failed to accept metrics connection: {:?}", e);
+                            continue;
+                        }
+                    };
+
+                    let store = metrics_store.clone();
+                    let metrics = metrics_metrics.clone();
+                    let aof_path = aof_path.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        match socket.read(&mut buf).await {
+                            Ok(n) => {
+                                let response = if buf[..n].starts_with(b"GET /metrics ") {
+                                    let aof_file_len = std::fs::metadata(&aof_path).map(|m| m.len()).unwrap_or(0);
+
+                                    let render_res = metrics.render(store.dbsize(), aof_file_len);
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        render_res.len(),
+                                        render_res
+                                    )
+                                } else {
+                                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                                };
+                                if let Err(e) = socket.write_all(response.as_bytes()).await {
+                                    log_warn!("Failed to write metrics response: {:?}", e);
+                                }
+                            },
+                            Err(e) => {
+                                log_warn!("Failed to read HTTP request: {:?}", e);
+                            },
+                        }
+                    });
+                },
             }
         }
     });
@@ -145,6 +206,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let client_token = cancellation_token.clone();
                 let client_id = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
                 let requirepass = requirepass.clone();
+                let metrics = metrics.clone();
                 tracker.spawn(async move {
                     let ctx = ClientContext {
                         store: &store,
@@ -153,6 +215,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         idle_timeout,
                         client_id,
                         requirepass: requirepass.as_deref(),
+                        metrics: &metrics,
                     };
                     if let Err(e) = handle_client(socket, peer_addr, ctx).await {
                         log_err!("Error handling client {}: {:?}", peer_addr, e);
@@ -265,12 +328,9 @@ fn check_auth(
 
 fn dispatch(
     args: &[Vec<u8>],
-    store: &Store,
-    aof: &Aof,
     protocol: &mut Protocol,
-    client_id: u64,
     authenticated: &mut bool,
-    requirepass: Option<&[u8]>,
+    ctx: &ClientContext<'_>,
 ) -> Reply {
     let parsed = Command::from_args(args);
 
@@ -288,12 +348,15 @@ fn dispatch(
     }
 
     let cmd = match parsed {
-        Ok(cmd) => cmd,
+        Ok(cmd) => {
+            ctx.metrics.count_command(&cmd);
+            cmd
+        }
         Err(e) => return Reply::from(e),
     };
 
     if let Command::Auth { username, password } = &cmd {
-        match check_auth(requirepass, username.as_deref(), password) {
+        match check_auth(ctx.requirepass, username.as_deref(), password) {
             Ok(_) => {
                 *authenticated = true;
                 return Reply::Simple("OK");
@@ -304,7 +367,7 @@ fn dispatch(
 
     #[cfg(feature = "full")]
     if matches!(cmd, Command::Rewriteaof) {
-        return match aof.rewrite(store) {
+        return match ctx.aof.rewrite(ctx.store) {
             Ok(()) => {
                 log_info!("AOF rewritten");
                 Reply::Simple("OK")
@@ -317,7 +380,7 @@ fn dispatch(
     }
     if let Command::Hello { protover, auth } = cmd {
         if let Some((username, password)) = auth {
-            match check_auth(requirepass, Some(&username), &password) {
+            match check_auth(ctx.requirepass, Some(&username), &password) {
                 Ok(_) => *authenticated = true,
                 Err(e) => return Reply::from(e),
             }
@@ -346,7 +409,7 @@ fn dispatch(
             (Reply::Bulk(b"proto".to_vec()), Reply::Integer(proto)),
             (
                 Reply::Bulk(b"id".to_vec()),
-                Reply::Integer(client_id as i64),
+                Reply::Integer(ctx.client_id as i64),
             ),
             (
                 Reply::Bulk(b"mode".to_vec()),
@@ -360,9 +423,9 @@ fn dispatch(
         ]);
     }
     if cmd.is_write() {
-        aof.run_write(cmd, args, store)
+        ctx.aof.run_write(cmd, args, ctx.store)
     } else {
-        cmd.execute(store)
+        cmd.execute(ctx.store)
     }
 }
 
@@ -373,6 +436,16 @@ struct ClientContext<'a> {
     idle_timeout: Option<Duration>,
     client_id: u64,
     requirepass: Option<&'a [u8]>,
+    metrics: &'a Metrics,
+}
+
+struct ClientGuard<'a> {
+    metrics: &'a Metrics,
+}
+impl Drop for ClientGuard<'_> {
+    fn drop(&mut self) {
+        self.metrics.client_disconnected();
+    }
 }
 
 async fn handle_client(
@@ -380,24 +453,21 @@ async fn handle_client(
     peer_addr: SocketAddr,
     ctx: ClientContext<'_>,
 ) -> tokio::io::Result<()> {
-    let ClientContext {
-        store,
-        aof,
-        cancellation_token,
-        idle_timeout,
-        client_id,
-        requirepass,
-    } = ctx;
+    ctx.metrics.client_connected();
+    let _guard = ClientGuard {
+        metrics: ctx.metrics,
+    };
+
     let mut out: Vec<u8> = Vec::new();
     let mut buffer: Vec<u8> = Vec::with_capacity(4096);
     let mut protocol = Protocol::Resp2;
-    let mut authenticated = requirepass.is_none();
+    let mut authenticated = ctx.requirepass.is_none();
     let mut seen_data = false;
     loop {
         let bytes_read = tokio::select! {
             res = stream.read_buf(&mut buffer) => res?,
-            _ = cancellation_token.cancelled() => return Ok(()),
-            _ = sleep(idle_timeout.unwrap_or_default()), if idle_timeout.is_some() => {
+            _ = ctx.cancellation_token.cancelled() => return Ok(()),
+            _ = sleep(ctx.idle_timeout.unwrap_or_default()), if ctx.idle_timeout.is_some() => {
                 log_debug!("Idle timeout: {}", peer_addr);
                 return Ok(());
             },
@@ -430,20 +500,16 @@ async fn handle_client(
                     if args.is_empty() {
                         continue;
                     }
-                    dispatch(
-                        &args,
-                        store,
-                        aof,
-                        &mut protocol,
-                        client_id,
-                        &mut authenticated,
-                        requirepass,
-                    )
-                    .encode(&mut out, &protocol);
+                    let cmd_result = dispatch(&args, &mut protocol, &mut authenticated, &ctx);
+                    if let Reply::Error(msg) = &cmd_result {
+                        ctx.metrics.count_error(msg.split(' ').next().unwrap());
+                    }
+                    cmd_result.encode(&mut out, &protocol)
                 }
                 Ok(None) => break,
                 Err(e) => {
                     log_err!("Protocol error: {:?}", e);
+                    ctx.metrics.count_error("ERR");
                     match e {
                         ParseError::UnbalancedQuotes => {
                             out.extend_from_slice(
@@ -471,6 +537,7 @@ async fn handle_client(
         }
 
         if buffer.len() > limits::MAX_BUFFER_SIZE {
+            ctx.metrics.count_error("ERR");
             stream
                 .write_all(b"-ERR Protocol error: request too large\r\n")
                 .await?;

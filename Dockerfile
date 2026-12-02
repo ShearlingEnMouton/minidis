@@ -18,5 +18,5 @@ COPY --from=builder /app/target/release/minidis /usr/local/bin/minidis
 USER nonroot
 COPY --from=builder --chown=nonroot:nonroot /data /data
 ENV AOF_PATH="/data/appendonly.aof"
-EXPOSE 3131
+EXPOSE 3131 9131
 ENTRYPOINT ["minidis"]

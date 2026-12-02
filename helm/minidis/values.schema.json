@@ -2,6 +2,12 @@
   "$schema": "https://json-schema.org/draft-07/schema#",
   "type": "object",
   "properties": {
+    "metricsPort": {
+      "description": "Port of the Prometheus metrics endpoint (METRICS_PORT). Must differ from port.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65535
+    },
     "replicas": {
       "description": "Number of pods. minidis is a single-node server, so only 1 is accepted.",
       "const": 1
