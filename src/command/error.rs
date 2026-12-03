@@ -41,6 +41,8 @@ impl From<StoreError> for CommandError {
 }
 
 impl CommandError {
+    pub const CODES: [&str; 5] = ["ERR", "WRONGTYPE", "NOAUTH", "WRONGPASS", "NOPROTO"];
+
     pub(super) fn unknown_command(args: &[Vec<u8>]) -> CommandError {
         let clean = |b: &[u8]| -> String {
             String::from_utf8_lossy(&b[..b.len().min(128)])

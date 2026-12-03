@@ -41,7 +41,10 @@ spec:
         image: {{ .Values.image.repository }}:{{ include "minidisservice.imageTag" . }}
         imagePullPolicy: {{ .Values.image.pullPolicy }}
         ports:
-        - containerPort: {{ .Values.port }}
+        - name: resp
+          containerPort: {{ .Values.port }}
+        - name: metrics
+          containerPort: {{ .Values.metricsPort }}
         envFrom:
         - configMapRef:
             name: {{ include "minidisservice.name" . }}-cm

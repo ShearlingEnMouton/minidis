@@ -6,6 +6,7 @@ metadata:
 {{ include "minidisservice.labels" . | indent 4 }}
 data:
   EXPOSE_PORT: {{ .Values.port | quote }}
+  METRICS_PORT: {{ .Values.metricsPort | quote }}
   BIND_ADDR: {{ .Values.bindAddress | quote }}
   LOG_LEVEL: {{ .Values.logLevel | quote }}
   SHUTDOWN_TIMEOUT: {{ .Values.shutdown.timeout | quote }}

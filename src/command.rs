@@ -12,6 +12,73 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub use types::Command;
 
 impl Command {
+    #[cfg(not(feature = "full"))]
+    pub const NAMES: [&str; 12] = [
+        "ping",
+        "echo",
+        "hello",
+        "auth",
+        "info",
+        "command",
+        "command|docs",
+        "client|setinfo",
+        "get",
+        "set",
+        "del",
+        "dbsize",
+    ];
+
+    #[cfg(feature = "full")]
+    pub const NAMES: [&str; 39] = [
+        "ping",
+        "echo",
+        "hello",
+        "auth",
+        "info",
+        "command",
+        "command|docs",
+        "client|setinfo",
+        "get",
+        "set",
+        "del",
+        "exists",
+        "setnx",
+        "mset",
+        "mget",
+        "append",
+        "incr",
+        "decr",
+        "keys",
+        "scan",
+        "ttl",
+        "pttl",
+        "expire",
+        "persist",
+        "dbsize",
+        "rewriteaof",
+        "lpush",
+        "rpush",
+        "lpop",
+        "rpop",
+        "llen",
+        "lrange",
+        "hset",
+        "hget",
+        "hdel",
+        "hlen",
+        "hexists",
+        "hgetall",
+        "type",
+    ];
+
+    pub const COUNT: usize = Self::NAMES.len();
+
+    pub fn index(&self) -> usize {
+        Self::NAMES
+            .iter()
+            .position(|name| *name == self.name())
+            .expect("every command name is listed in Command::NAMES")
+    }
     fn parse_int(arg: &[u8]) -> Result<i64, CommandError> {
         crate::store::check_int(arg).ok_or(CommandError::NotAnInteger)
     }
@@ -374,7 +441,6 @@ impl Command {
                 1 => Ok(Command::Rewriteaof),
                 _ => Err(CommandError::WrongArity("rewriteaof")),
             },
-            #[cfg(feature = "full")]
             b"DBSIZE" => match args.len() {
                 1 => Ok(Command::Dbsize {}),
                 _ => Err(CommandError::WrongArity("dbsize")),
@@ -615,7 +681,6 @@ impl Command {
                 let result = store.persist(&key);
                 Reply::Integer(result.into())
             }
-            #[cfg(feature = "full")]
             Command::Dbsize {} => Reply::Integer(store.dbsize() as i64),
             #[cfg(feature = "full")]
             Command::Rewriteaof => Reply::Error("ERR REWRITEAOF is handled by the AOF".to_string()),
@@ -710,6 +775,77 @@ impl Command {
             | Command::Incr { .. }
             | Command::Decr { .. } => true,
             _ => false,
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Command::Ping { .. } => "ping",
+            Command::Echo { .. } => "echo",
+            Command::Hello { .. } => "hello",
+            Command::Auth { .. } => "auth",
+            Command::Info { .. } => "info",
+            Command::Commands => "command",
+            Command::CommandsDocs => "command|docs",
+            Command::ClientSetinfo => "client|setinfo",
+            Command::Get { .. } => "get",
+            Command::Set { .. } => "set",
+            Command::Del { .. } => "del",
+            #[cfg(feature = "full")]
+            Command::Exists { .. } => "exists",
+            #[cfg(feature = "full")]
+            Command::Setnx { .. } => "setnx",
+            #[cfg(feature = "full")]
+            Command::Mset { .. } => "mset",
+            #[cfg(feature = "full")]
+            Command::Mget { .. } => "mget",
+            #[cfg(feature = "full")]
+            Command::Append { .. } => "append",
+            #[cfg(feature = "full")]
+            Command::Incr { .. } => "incr",
+            #[cfg(feature = "full")]
+            Command::Decr { .. } => "decr",
+            #[cfg(feature = "full")]
+            Command::Keys { .. } => "keys",
+            #[cfg(feature = "full")]
+            Command::Scan { .. } => "scan",
+            #[cfg(feature = "full")]
+            Command::Ttl { .. } => "ttl",
+            #[cfg(feature = "full")]
+            Command::Pttl { .. } => "pttl",
+            #[cfg(feature = "full")]
+            Command::Expire { .. } => "expire",
+            #[cfg(feature = "full")]
+            Command::Persist { .. } => "persist",
+            Command::Dbsize { .. } => "dbsize",
+            #[cfg(feature = "full")]
+            Command::Rewriteaof => "rewriteaof",
+            #[cfg(feature = "full")]
+            Command::Lpush { .. } => "lpush",
+            #[cfg(feature = "full")]
+            Command::Rpush { .. } => "rpush",
+            #[cfg(feature = "full")]
+            Command::Lpop { .. } => "lpop",
+            #[cfg(feature = "full")]
+            Command::Rpop { .. } => "rpop",
+            #[cfg(feature = "full")]
+            Command::Llen { .. } => "llen",
+            #[cfg(feature = "full")]
+            Command::Lrange { .. } => "lrange",
+            #[cfg(feature = "full")]
+            Command::Hset { .. } => "hset",
+            #[cfg(feature = "full")]
+            Command::Hget { .. } => "hget",
+            #[cfg(feature = "full")]
+            Command::Hdel { .. } => "hdel",
+            #[cfg(feature = "full")]
+            Command::Hlen { .. } => "hlen",
+            #[cfg(feature = "full")]
+            Command::Hexists { .. } => "hexists",
+            #[cfg(feature = "full")]
+            Command::Hgetall { .. } => "hgetall",
+            #[cfg(feature = "full")]
+            Command::Type { .. } => "type",
         }
     }
 }
@@ -1278,7 +1414,6 @@ mod tests {
             &["HEXISTS", "k", "f"][..],
             &["HGETALL", "k"][..],
             &["TYPE", "k"][..],
-            &["DBSIZE"][..],
             &["REWRITEAOF"][..],
             &["EXISTS", "k"][..],
             &["SETNX", "k", "v"][..],
