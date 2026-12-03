@@ -371,9 +371,10 @@ Minor releases can add commands, options, environment variables and chart values
 
 Pushing a tag like `v1.2.0` or `v1.2.0-rc.1` runs the release workflow, which:
 
-1. Builds the full and lite images from the same tag and pushes them to GHCR, tagged without the leading `v` (`1.2.0` and `1.2.0-lite`). `latest` is only ever given to the full image
-2. Packages the Helm chart with the same version and pushes it to GHCR
-3. Creates a GitHub Release, marked as a pre-release if the tag contains `-`
+1. Checks that the tag without the leading `v` equals the `version` in `Cargo.toml`, and stops otherwise. The binary reports that version in `INFO`, `HELLO` and `minidis_build_info`, so `Cargo.toml` must be updated and committed before the tag is pushed
+2. Builds the full and lite images from the same tag and pushes them to GHCR, tagged without the leading `v` (`1.2.0` and `1.2.0-lite`). `latest` is only ever given to the full image
+3. Packages the Helm chart with the same version and pushes it to GHCR
+4. Creates a GitHub Release, marked as a pre-release if the tag contains `-`
 
 ## Development
 
