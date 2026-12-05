@@ -1171,6 +1171,53 @@ fn info_reports_that_the_server_is_not_loading() {
     assert!(!server_only.contains("loading"), "{server_only:?}");
 }
 
+fn info_field(reply: &str, field: &str) -> u64 {
+    reply
+        .split("\r\n")
+        .find_map(|line| line.strip_prefix(&format!("{field}:")))
+        .unwrap_or_else(|| panic!("no {field} in {reply:?}"))
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn info_reports_client_and_command_counters() {
+    let dir = TempDir::new();
+    let server = Server::start(&dir.aof());
+    let mut a = server.connect();
+    let mut b = server.connect();
+
+    assert_eq!(send(&mut a, &["PING"]), "+PONG\r\n");
+    assert_eq!(send(&mut a, &["PING"]), "+PONG\r\n");
+    assert_eq!(send(&mut b, &["PING"]), "+PONG\r\n");
+
+    let stats = send(&mut a, &["INFO", "stats"]);
+    assert!(stats.contains("# Stats\r\n"), "{stats:?}");
+    assert_eq!(info_field(&stats, "total_commands_processed"), 4);
+    assert_eq!(info_field(&stats, "total_connections_received"), 3);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let clients = send(&mut a, &["INFO", "clients"]);
+        if info_field(&clients, "connected_clients") == 2 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{clients:?}");
+        sleep(Duration::from_millis(20));
+    }
+
+    drop(b);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let clients = send(&mut a, &["INFO", "clients"]);
+        if info_field(&clients, "connected_clients") == 1 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{clients:?}");
+        sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn client_handshake_commands_are_accepted() {
     let dir = TempDir::new();

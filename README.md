@@ -45,10 +45,16 @@ The string commands follow Redis behavior:
 - `COUNT` (default `10`) is the number of keys examined per call, not the number returned. `MATCH` filters the examined keys, so a call can return no keys together with a non-zero cursor. Keys with the same hash are always returned by the same call, so a call can examine slightly more than `COUNT` keys.
 - A cursor is a position in an ordering of the keys by hash. It is only valid until the server restarts. The ordering is kept in a second index next to the data, which stores each key name a second time.
 
-`HELLO`, `INFO`, `COMMAND` and `CLIENT SETINFO` exist so that clients can complete their connection handshake, and their replies are fixed or empty:
+`HELLO`, `INFO`, `COMMAND` and `CLIENT SETINFO` exist so that clients can complete their connection handshake. Apart from the counters in `INFO`, their replies are fixed or empty:
 
 - `HELLO ... SETNAME clientname` is accepted, but the name is not stored.
-- `INFO` has two sections, `server` and `persistence`. `persistence` always reports `loading:0`, because the server accepts connections only after the AOF has been replayed. An unknown section returns an empty reply.
+- `INFO` has four sections, in this order: `server`, `clients`, `persistence` and `stats`. `INFO` without an argument returns all of them, and section names are case-insensitive. An unknown section returns an empty reply.
+  - `server`: `minidis_version` and `redis_mode:standalone`
+  - `clients`: `connected_clients`, the client connections currently open
+  - `persistence`: always `loading:0`, because the server accepts connections only after the AOF has been replayed
+  - `stats`: `total_connections_received` and `total_commands_processed`, counted since startup. A command is counted once it is recognized, including `INFO` itself; unknown commands and commands with the wrong number of arguments are not
+
+  These counters are the same ones that the [Prometheus metrics](#metrics) expose.
 - `COMMAND` returns an empty array and `COMMAND DOCS` returns an empty map.
 - `CLIENT SETINFO` returns `OK` for any attribute and does not store the value.
 - Other `CLIENT` and `COMMAND` subcommands are rejected as unknown commands.
@@ -118,7 +124,7 @@ In interactive mode, `redis-cli` sends `COMMAND DOCS`, `INFO SERVER` and `COMMAN
 | `--latency` | Works |
 | `--pipe` | Works. After the data it sends an empty line and an `ECHO` marker, and finishes when the marker comes back |
 | `--bigkeys`, `--memkeys` | Fail, because they send `READONLY` first |
-| `--stat` | Runs, but shows invalid numbers, because `CONFIG GET` and most `INFO` fields are missing |
+| `--stat` | Runs. The `clients`, `requests` and `connections` columns are correct; `keys` and `mem` are not, because `INFO` has no `keyspace` section or `used_memory` field and `CONFIG GET` is not supported |
 
 ## Authentication
 
