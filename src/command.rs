@@ -2,9 +2,9 @@ mod error;
 mod reply;
 mod types;
 
-use crate::store::Store;
 #[cfg(feature = "full")]
 use crate::store::TtlStatus;
+use crate::{metrics::Metrics, store::Store};
 pub use error::CommandError;
 pub use reply::{Protocol, Reply};
 #[cfg(feature = "full")]
@@ -553,16 +553,27 @@ impl Command {
         }
     }
 
-    fn info_text(section: Option<&[u8]>) -> Vec<u8> {
+    pub fn info_text(section: Option<&[u8]>, metrics: &Metrics) -> Vec<u8> {
         let server = format!(
             "# Server\r\nminidis_version:{}\r\nredis_mode:standalone\r\n",
             env!("CARGO_PKG_VERSION")
         );
+        let clients = format!(
+            "# Clients\r\nconnected_clients:{}\r\n",
+            metrics.connected_clients()
+        );
         let persistence = "# Persistence\r\nloading:0\r\n";
+        let stats = format!(
+            "# Stats\r\ntotal_connections_received:{}\r\ntotal_commands_processed:{}\r\n",
+            metrics.connections_received(),
+            metrics.commands_processed()
+        );
         let text = match section {
-            None => format!("{server}\r\n{persistence}"),
+            None => format!("{server}\r\n{clients}\r\n{persistence}\r\n{stats}"),
             Some(name) if name.eq_ignore_ascii_case(b"server") => server,
+            Some(name) if name.eq_ignore_ascii_case(b"clients") => clients,
             Some(name) if name.eq_ignore_ascii_case(b"persistence") => persistence.to_owned(),
+            Some(name) if name.eq_ignore_ascii_case(b"stats") => stats,
             Some(_) => String::new(),
         };
         text.into_bytes()
@@ -581,7 +592,9 @@ impl Command {
             Command::Hello { .. } => {
                 Reply::Error("NOPROTO unsupported protocol version".to_owned())
             }
-            Command::Info { section } => Reply::Bulk(Self::info_text(section.as_deref())),
+            Command::Info { .. } => {
+                Reply::Error("ERR INFO is handled by the connection".to_owned())
+            }
             Command::Commands => Reply::Array(Vec::new()),
             Command::CommandsDocs => Reply::Map(Vec::new()),
             Command::ClientSetinfo => Reply::Simple("OK"),
@@ -1485,6 +1498,7 @@ mod execute_tests {
         run_with(store, parts, &Protocol::Resp2)
     }
 
+    #[cfg(feature = "full")]
     fn bulk(text: &str) -> String {
         format!("${}\r\n{}\r\n", text.len(), text)
     }
@@ -1727,19 +1741,43 @@ mod execute_tests {
 
     #[test]
     fn info_replies_with_the_requested_section() {
-        let store = Store::new();
+        let metrics = Metrics::new();
+        metrics.client_connected();
+        metrics.client_connected();
+        metrics.client_disconnected();
+        metrics.count_command(&Command::Ping { message: None });
+        metrics.count_command(&Command::Ping { message: None });
+        metrics.count_command(&Command::Get { key: b"k".to_vec() });
+
+        let info = |section: Option<&str>| {
+            String::from_utf8(Command::info_text(section.map(str::as_bytes), &metrics)).unwrap()
+        };
         let server = format!(
             "# Server\r\nminidis_version:{}\r\nredis_mode:standalone\r\n",
             env!("CARGO_PKG_VERSION")
         );
+        let clients = "# Clients\r\nconnected_clients:1\r\n";
         let persistence = "# Persistence\r\nloading:0\r\n";
+        let stats = "# Stats\r\ntotal_connections_received:2\r\ntotal_commands_processed:3\r\n";
+
+        assert_eq!(
+            info(None),
+            format!("{server}\r\n{clients}\r\n{persistence}\r\n{stats}")
+        );
+        assert_eq!(info(Some("server")), server);
+        assert_eq!(info(Some("Clients")), clients);
+        assert_eq!(info(Some("PERSISTENCE")), persistence);
+        assert_eq!(info(Some("stats")), stats);
+        assert_eq!(info(Some("nope")), "");
+    }
+
+    #[test]
+    fn info_is_answered_by_the_connection() {
+        let store = Store::new();
         assert_eq!(
             run(&store, &["INFO"]),
-            bulk(&format!("{server}\r\n{persistence}"))
+            "-ERR INFO is handled by the connection\r\n"
         );
-        assert_eq!(run(&store, &["INFO", "server"]), bulk(&server));
-        assert_eq!(run(&store, &["INFO", "PERSISTENCE"]), bulk(persistence));
-        assert_eq!(run(&store, &["INFO", "nope"]), "$0\r\n\r\n");
     }
 
     #[test]

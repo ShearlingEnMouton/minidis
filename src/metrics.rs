@@ -56,6 +56,21 @@ impl Metrics {
         self.expired_keys_total.fetch_add(n, Ordering::Relaxed);
     }
 
+    pub fn connected_clients(&self) -> u64 {
+        self.connected_clients.load(Ordering::Relaxed)
+    }
+
+    pub fn connections_received(&self) -> u64 {
+        self.connections_received_total.load(Ordering::Relaxed)
+    }
+
+    pub fn commands_processed(&self) -> u64 {
+        self.commands_processed_total
+            .iter()
+            .map(|n| n.load(Ordering::Relaxed))
+            .sum()
+    }
+
     pub fn render(&self, keys: usize, aof_size: u64) -> String {
         let mut out = String::new();
 
@@ -68,7 +83,7 @@ impl Metrics {
         writeln!(
             out,
             "minidis_connected_clients {}",
-            self.connected_clients.load(Ordering::Relaxed)
+            self.connected_clients()
         )
         .unwrap();
 
@@ -81,7 +96,7 @@ impl Metrics {
         writeln!(
             out,
             "minidis_connections_received_total {}",
-            self.connections_received_total.load(Ordering::Relaxed)
+            self.connections_received()
         )
         .unwrap();
 

@@ -355,6 +355,10 @@ fn dispatch(
         Err(e) => return Reply::from(e),
     };
 
+    if let Command::Info { section } = &cmd {
+        return Reply::Bulk(Command::info_text(section.as_deref(), ctx.metrics));
+    }
+
     if let Command::Auth { username, password } = &cmd {
         match check_auth(ctx.requirepass, username.as_deref(), password) {
             Ok(_) => {
