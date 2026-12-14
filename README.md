@@ -245,7 +245,7 @@ The server starts listening only after the replay, so clients and the Kubernetes
 
 ## Metrics
 
-The server answers `GET /metrics` on `METRICS_PORT` (`9131` by default) with the Prometheus text format (`text/plain; version=0.0.4`). The endpoint is a minimal HTTP/1.1 handler: each connection serves one request and is then closed, and any other method or path returns `404 Not Found`.
+The server answers `GET /metrics` on `METRICS_PORT` (`9131` by default) with the Prometheus text format (`text/plain; version=0.0.4`). The endpoint is a minimal HTTP/1.1 handler: each connection serves one request and is then closed, and any other method or path returns `404 Not Found`. The server reads the request until the blank line that ends the headers, so a request that arrives in several TCP segments is handled like one sent in a single write. Requests whose headers exceed 8 KiB get `431 Request Header Fields Too Large`, and a connection that does not send a complete request within 5 seconds is closed without a reply. A request body is never read.
 
 ```sh
 curl http://127.0.0.1:9131/metrics
