@@ -1450,6 +1450,28 @@ fn metrics_endpoint_rejects_oversized_headers() {
 }
 
 #[test]
+fn metrics_endpoint_closes_when_the_client_hangs_up_mid_request() {
+    let dir = TempDir::new();
+    let server = Server::start(&dir.aof());
+    let mut stream = server.metrics_connect();
+
+    stream
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: local")
+        .unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+
+    let started = Instant::now();
+    assert_eq!(read_http_response(&mut stream), "");
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    assert!(
+        server
+            .http_get("/metrics")
+            .starts_with("HTTP/1.1 200 OK\r\n")
+    );
+}
+
+#[test]
 fn metrics_endpoint_closes_an_idle_connection() {
     let dir = TempDir::new();
     let server = Server::start(&dir.aof());
