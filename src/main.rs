@@ -139,42 +139,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     break
                 },
                 res = metrics_listener.accept() => {
-                    let (mut socket, _) = match res {
+                    let (socket, _) = match res {
                         Ok(conn) => conn,
                         Err(e) => {
                             log_warn!("Failed to accept metrics connection: {:?}", e);
                             continue;
                         }
                     };
-
-                    let store = metrics_store.clone();
-                    let metrics = metrics_metrics.clone();
-                    let aof_path = aof_path.clone();
-                    tokio::spawn(async move {
-                        let mut buf = [0u8; 1024];
-                        match socket.read(&mut buf).await {
-                            Ok(n) => {
-                                let response = if buf[..n].starts_with(b"GET /metrics ") {
-                                    let aof_file_len = std::fs::metadata(&aof_path).map(|m| m.len()).unwrap_or(0);
-
-                                    let render_res = metrics.render(store.dbsize(), aof_file_len);
-                                    format!(
-                                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                        render_res.len(),
-                                        render_res
-                                    )
-                                } else {
-                                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
-                                };
-                                if let Err(e) = socket.write_all(response.as_bytes()).await {
-                                    log_warn!("Failed to write metrics response: {:?}", e);
-                                }
-                            },
-                            Err(e) => {
-                                log_warn!("Failed to read HTTP request: {:?}", e);
-                            },
-                        }
-                    });
+                    tokio::spawn(serve_metrics(
+                        socket,
+                        metrics_metrics.clone(),
+                        metrics_store.clone(),
+                        aof_path.clone(),
+                    ));
                 },
             }
         }
@@ -237,6 +214,73 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     aof.fsync_before_shutdown()?;
 
     Ok(())
+}
+
+const METRICS_REQUEST_LIMIT: usize = 8 * 1024;
+const METRICS_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+enum MetricsRequest {
+    Complete(Vec<u8>),
+    TooLarge,
+}
+
+async fn read_metrics_request(socket: &mut TcpStream) -> std::io::Result<Option<MetricsRequest>> {
+    let mut buf = Vec::with_capacity(1024);
+    loop {
+        if socket.read_buf(&mut buf).await? == 0 {
+            return Ok(None);
+        }
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            return Ok(Some(MetricsRequest::Complete(buf)));
+        }
+        if buf.len() > METRICS_REQUEST_LIMIT {
+            return Ok(Some(MetricsRequest::TooLarge));
+        }
+    }
+}
+
+async fn serve_metrics(
+    mut socket: TcpStream,
+    metrics: Arc<Metrics>,
+    store: Store,
+    aof_path: String,
+) {
+    let request = match timeout(METRICS_REQUEST_TIMEOUT, read_metrics_request(&mut socket)).await {
+        Ok(Ok(Some(request))) => request,
+        Ok(Ok(None)) => {
+            log_debug!("Metrics connection closed before a complete request");
+            return;
+        }
+        Ok(Err(e)) => {
+            log_warn!("Failed to read HTTP request: {:?}", e);
+            return;
+        }
+        Err(_) => {
+            log_debug!("Metrics request timed out");
+            return;
+        }
+    };
+
+    let response = match request {
+        MetricsRequest::Complete(buf) if buf.starts_with(b"GET /metrics ") => {
+            let aof_file_len = std::fs::metadata(&aof_path).map(|m| m.len()).unwrap_or(0);
+            let body = metrics.render(store.dbsize(), aof_file_len);
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+        }
+        MetricsRequest::Complete(_) => {
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+        }
+        MetricsRequest::TooLarge => {
+            "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+        }
+    };
+    if let Err(e) = socket.write_all(response.as_bytes()).await {
+        log_warn!("Failed to write metrics response: {:?}", e);
+    }
 }
 
 async fn shutdown_signal(mut sigint: Signal, mut sigterm: Signal, token: CancellationToken) {

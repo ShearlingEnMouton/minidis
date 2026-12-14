@@ -126,9 +126,9 @@ impl Server {
         stream
     }
 
-    fn http_get(&self, path: &str) -> String {
+    fn metrics_connect(&self) -> TcpStream {
         let deadline = Instant::now() + Duration::from_secs(5);
-        let mut stream = loop {
+        let stream = loop {
             match TcpStream::connect(("127.0.0.1", self.metrics_port)) {
                 Ok(stream) => break stream,
                 Err(e) => {
@@ -140,6 +140,11 @@ impl Server {
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
+        stream
+    }
+
+    fn http_get(&self, path: &str) -> String {
+        let mut stream = self.metrics_connect();
         let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
         stream.write_all(request.as_bytes()).unwrap();
         let mut response = String::new();
@@ -1390,4 +1395,102 @@ fn metrics_endpoint_answers_404_for_other_paths() {
             "{path}: {response:?}"
         );
     }
+}
+
+fn read_http_response(stream: &mut TcpStream) -> String {
+    let mut response = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => response.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset && !response.is_empty() => {
+                break;
+            }
+            Err(e) => panic!("read failed after {} bytes: {e}", response.len()),
+        }
+    }
+    String::from_utf8(response).unwrap()
+}
+
+#[test]
+fn metrics_endpoint_reads_a_request_split_across_writes() {
+    let dir = TempDir::new();
+    let server = Server::start(&dir.aof());
+    let mut stream = server.metrics_connect();
+
+    stream.write_all(b"GET /met").unwrap();
+    sleep(Duration::from_millis(200));
+    stream.write_all(b"rics HTTP/1.1\r\nHost: local").unwrap();
+    sleep(Duration::from_millis(200));
+    stream.write_all(b"host\r\n\r\n").unwrap();
+
+    let response = read_http_response(&mut stream);
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response:?}");
+    assert!(response.contains("minidis_build_info{"), "{response:?}");
+}
+
+#[test]
+fn metrics_endpoint_rejects_oversized_headers() {
+    let dir = TempDir::new();
+    let server = Server::start(&dir.aof());
+    let mut stream = server.metrics_connect();
+
+    let request = format!(
+        "GET /metrics HTTP/1.1\r\nX-Padding: {}\r\n",
+        "a".repeat(9 * 1024)
+    );
+    stream.write_all(request.as_bytes()).unwrap();
+
+    let response = read_http_response(&mut stream);
+    assert!(
+        response.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"),
+        "{response:?}"
+    );
+}
+
+#[test]
+fn metrics_endpoint_closes_when_the_client_hangs_up_mid_request() {
+    let dir = TempDir::new();
+    let server = Server::start(&dir.aof());
+    let mut stream = server.metrics_connect();
+
+    stream
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: local")
+        .unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+
+    let started = Instant::now();
+    assert_eq!(read_http_response(&mut stream), "");
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    assert!(
+        server
+            .http_get("/metrics")
+            .starts_with("HTTP/1.1 200 OK\r\n")
+    );
+}
+
+#[test]
+fn metrics_endpoint_closes_an_idle_connection() {
+    let dir = TempDir::new();
+    let server = Server::start(&dir.aof());
+    let mut stream = server.metrics_connect();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+
+    let started = Instant::now();
+    let mut buf = [0u8; 16];
+    let n = stream.read(&mut buf).unwrap();
+    assert_eq!(n, 0);
+    let waited = started.elapsed();
+    assert!(waited >= Duration::from_secs(4), "{waited:?}");
+    assert!(waited < Duration::from_secs(8), "{waited:?}");
+
+    assert!(
+        server
+            .http_get("/metrics")
+            .starts_with("HTTP/1.1 200 OK\r\n")
+    );
 }
